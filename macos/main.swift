@@ -206,6 +206,17 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
     // MARK: WKUIDelegate — file picker and JS dialogs
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        // Test hook: `--pick <file>` (or `--pick CANCEL`) answers the page's
+        // file picker after `--pick-delay` seconds (default 0.5) instead of
+        // showing the panel, so the web Open button path can be tested.
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--pick"), i + 1 < args.count {
+            let delay = args.firstIndex(of: "--pick-delay").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 0.5
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                completionHandler(args[i + 1] == "CANCEL" ? nil : [URL(fileURLWithPath: args[i + 1])])
+            }
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = false
@@ -266,16 +277,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller?.open(URL(fileURLWithPath: args[i + 1]))
         }
         // Test hook: `--snapshot <out.png>` writes a window snapshot plus a
-        // JSON status file (<out>.json) after 25 s, then quits.
+        // JSON status file (<out>.json) after 25 s (`--snapshot-delay <s>`), then quits.
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count, let controller {
             let out = URL(fileURLWithPath: args[i + 1])
-            // Optional `--eval <js>`: run in the page 5 s before the snapshot
+            func seconds(_ flag: String, _ fallback: Double) -> Double {
+                args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? fallback
+            }
+            // Optional `--eval <js>`: run in the page after 20 s (`--eval-delay <s>`)
             if let e = args.firstIndex(of: "--eval"), e + 1 < args.count {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds("--eval-delay", 20)) {
                     controller.webView.evaluateJavaScript(args[e + 1], completionHandler: nil)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds("--snapshot-delay", 25)) {
                 let js = """
                 JSON.stringify({
                   openButton: (() => { const b = document.querySelector('.toolbar-btn--primary')?.getBoundingClientRect(); return b ? [b.left, b.top, b.width, b.height] : null })(),

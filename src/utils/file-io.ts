@@ -1,11 +1,30 @@
+// The <input> must stay reachable until the picker closes. A detached input
+// that only its own onchange handler points to can be garbage-collected while
+// the native file picker is open; WebKit (Safari, the Mac app) then drops the
+// chosen file and `change` never fires, so the pick silently does nothing.
+// Keep it in the DOM (invisible) and in a module variable until change/cancel.
+let pendingInput: HTMLInputElement | null = null
+
 export function triggerFileInput(accept: string): Promise<File | null> {
   return new Promise((resolve) => {
+    // A cancelled pick in a browser without the `cancel` event leaves its
+    // input behind: drop it (its promise was never going to settle anyway).
+    pendingInput?.remove()
     const input = document.createElement('input')
     input.type = 'file'
     input.accept = accept
-    input.onchange = () => {
-      resolve(input.files?.[0] ?? null)
+    input.tabIndex = -1
+    input.setAttribute('aria-hidden', 'true')
+    input.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none'
+    const finish = (file: File | null) => {
+      input.remove()
+      if (pendingInput === input) pendingInput = null
+      resolve(file)
     }
+    input.addEventListener('change', () => finish(input.files?.[0] ?? null), { once: true })
+    input.addEventListener('cancel', () => finish(null), { once: true })
+    document.body.appendChild(input)
+    pendingInput = input
     input.click()
   })
 }
