@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local environments, secrets and agent state: never commit
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.swarm/
