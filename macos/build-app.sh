@@ -1,15 +1,30 @@
 #!/bin/bash
-# Build "RAW Editor.app" (native macOS wrapper around the web app) and,
-# with --install, copy it to /Applications.
+# Build "RAW Editor.app" (native macOS wrapper around the web app).
 #   ./macos/build-app.sh            # build into macos/build/
-#   ./macos/build-app.sh --install  # build and install
+#   ./macos/build-app.sh --install  # ...and copy it to /Applications
+#   ./macos/build-app.sh --dmg      # ...and package RAW-Editor-<version>.dmg for a release
 set -euo pipefail
+
+# The Mac app is versioned on its own (releases are tagged macos-vX.Y.Z; the
+# web app's package.json version and vX.Y.Z tags are separate). Bump
+# MAC_VERSION for each release (semver) and MAC_BUILD every time.
+MAC_VERSION="1.0.0"
+MAC_BUILD="1"
+
+INSTALL=0
+DMG=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=1 ;;
+    --dmg) DMG=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 OUT="$HERE/build"
 APP="$OUT/RAW Editor.app"
-VERSION="$(node -p "require('$ROOT/package.json').version")"
 
 echo "==> Building web app"
 (cd "$ROOT" && npm run build)
@@ -20,7 +35,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp -R "$ROOT/dist" "$APP/Contents/Resources/web"
 # Service worker / PWA files are not used inside the app bundle
 rm -f "$APP/Contents/Resources/web/sw.js" "$APP/Contents/Resources/web/registerSW.js" "$APP/Contents/Resources/web"/workbox-*.js
-sed "s/__VERSION__/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
+sed -e "s/__VERSION__/$MAC_VERSION/g" -e "s/__BUILD__/$MAC_BUILD/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
 
 echo "==> Compiling Swift wrapper (arm64)"
 swiftc -O -target arm64-apple-macos14.0 \
@@ -42,7 +57,24 @@ rm -rf "$ICONSET"
 echo "==> Ad-hoc signing"
 codesign --force --deep --sign - "$APP"
 
-if [[ "${1:-}" == "--install" ]]; then
+if [[ $DMG == 1 ]]; then
+  # Drag-to-install disk image: the app next to a link to /Applications.
+  echo "==> Disk image"
+  DMG_PATH="$OUT/RAW-Editor-$MAC_VERSION.dmg"
+  STAGE="$OUT/dmg"
+  rm -rf "$STAGE" "$DMG_PATH" && mkdir -p "$STAGE"
+  cp -R "$APP" "$STAGE/"
+  ln -s /Applications "$STAGE/Applications"
+  if diskutil image create from -h >/dev/null 2>&1; then
+    diskutil image create from --format UDZO --volumeName "RAW Editor $MAC_VERSION" "$STAGE" "$DMG_PATH" >/dev/null
+  else # older macOS without `diskutil image`
+    hdiutil create -volname "RAW Editor $MAC_VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG_PATH" >/dev/null
+  fi
+  rm -rf "$STAGE"
+  echo "Disk image: $DMG_PATH"
+fi
+
+if [[ $INSTALL == 1 ]]; then
   echo "==> Installing to /Applications"
   rm -rf "/Applications/RAW Editor.app"
   cp -R "$APP" "/Applications/RAW Editor.app"

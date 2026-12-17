@@ -1,0 +1,39 @@
+# RAW Editor for Mac: changelog
+
+Notable changes to the Mac app. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/). Mac releases are tagged
+`macos-vX.Y.Z`; the `vX.Y.Z` tags belong to the web app.
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-17
+
+First release of the native Mac app, for Apple Silicon Macs on macOS 14 or
+later.
+
+### Added
+
+- A native window around the editor: the standard Open and Save panels,
+  exports saved as downloads, and "Open With" from Finder for DNG, JPEG,
+  HEIC, PNG, TIFF and other image types.
+- Arrow keys step to the previous or next photo in the current photo's
+  folder, in Finder's name order. Each photo keeps its own edits, and photos
+  you only flip past aren't added to Recent.
+- Trackpad pinch to zoom, plus View menu zoom: ⌘+, ⌘− and ⌘0 to fit.
+- App icon.
+
+### Changed
+
+- RAW files open faster: quicker demosaicing and lossless JPEG decoding, and
+  the embedded preview of a ProRAW file is found through its image
+  directories instead of a byte scan.
+- Less work while editing: masks are only redrawn when their shape changes,
+  and the canvas no longer re-renders for UI-only changes.
+
+### Fixed
+
+- Choosing a photo with Open could do nothing at all.
+
+[Unreleased]: https://github.com/pratikjaiswal1998/raw-editor/compare/macos-v1.0.0...HEAD
+[1.0.0]: https://github.com/pratikjaiswal1998/raw-editor/releases/tag/macos-v1.0.0

@@ -52,9 +52,24 @@ Everything runs 100% in your browser. No images are uploaded anywhere. The app n
 
 `macos/` wraps the built web app in a small native Swift/WKWebView app
 (Apple Silicon, macOS 14+): native Open/Save panels, export downloads,
-"Open With" from Finder for DNG/JPEG/HEIC and friends, trackpad pinch zoom,
-and ⌘+ / ⌘− / ⌘0 to zoom the photo or fit it to the window.
+"Open With" from Finder for DNG/JPEG/HEIC and friends, arrow keys to step
+through the photo's folder, trackpad pinch zoom, and ⌘+ / ⌘− / ⌘0 to zoom
+the photo or fit it to the window. Changes are listed in
+[macos/CHANGELOG.md](macos/CHANGELOG.md).
+
+**Install:** download `RAW-Editor-<version>.dmg` from the
+[Mac releases](https://github.com/pratikjaiswal1998/raw-editor/releases)
+(tagged `macos-v…`), open it and drag RAW Editor to Applications. The app
+isn't notarized by Apple yet, so the first launch is blocked: open
+System Settings › Privacy & Security and click **Open Anyway** next to
+RAW Editor.
+
+**Build:**
 
 ```bash
 ./macos/build-app.sh --install   # builds dist/, the app bundle and icon, installs to /Applications
+./macos/build-app.sh --dmg       # also packages macos/build/RAW-Editor-<version>.dmg for a release
 ```
+
+The Mac app's version (`MAC_VERSION`, `MAC_BUILD`) lives in
+`macos/build-app.sh`, separate from the web app's `package.json`.
