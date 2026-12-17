@@ -13,6 +13,23 @@ export function getPipeline(): RenderPipeline | null {
 // Module-level mask worker
 const maskWorker = new Worker(new URL('../masks/mask-worker.ts', import.meta.url), { type: 'module' })
 
+// Zoom change for one wheel event.
+// A mouse wheel sends one event per notch: keep the original 10% step for
+// those (legacy wheelDelta is a multiple of 120, or deltaMode is lines/pages).
+// Trackpads, Magic Mouse and smooth-scrolling utilities instead send dozens of
+// small pixel deltas per gesture plus momentum; a fixed 10% per event shot the
+// zoom straight to its 0.1×/10× limits, so scale those by distance travelled.
+// ctrlKey + wheel is a trackpad pinch in Chromium/Firefox.
+function wheelZoomFactor(e: WheelEvent): number {
+  if (e.deltaY === 0) return 1 // horizontal-only scroll: no zoom
+  const legacyDelta = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY
+  const isNotch = e.deltaMode !== 0 ||
+    (typeof legacyDelta === 'number' && legacyDelta !== 0 && legacyDelta % 120 === 0)
+  if (isNotch && !e.ctrlKey) return e.deltaY > 0 ? 0.9 : 1.1
+  const px = Math.max(-100, Math.min(100, e.deltaY))
+  return Math.exp(-px * (e.ctrlKey ? 0.01 : 0.0015))
+}
+
 interface MaskPayload {
   masks: { shape: MaskShape; inverted: boolean }[]
   width: number
@@ -236,11 +253,31 @@ export function Canvas() {
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault()
       const store = useEditorStore.getState()
-      const delta = e.deltaY > 0 ? 0.9 : 1.1
-      store.setZoom(store.zoom * delta)
+      store.setZoom(store.zoom * wheelZoomFactor(e))
+    }
+
+    // Trackpad pinch in Safari / WKWebView arrives as WebKit gesture events
+    // (scale is relative to the start of the pinch). On iOS the same pinch
+    // also fires touch events, which already zoom — skip gestures while
+    // fingers are down so the zoom isn't applied twice.
+    let touchesDown = 0
+    let gestureStartZoom = 1
+    const handleGestureStart = (e: Event) => {
+      if (touchesDown > 0) return
+      e.preventDefault()
+      gestureStartZoom = useEditorStore.getState().zoom
+    }
+    const handleGestureChange = (e: Event) => {
+      if (touchesDown > 0) return
+      e.preventDefault()
+      const scale = (e as Event & { scale?: number }).scale
+      if (typeof scale === 'number' && scale > 0) {
+        useEditorStore.getState().setZoom(gestureStartZoom * scale)
+      }
     }
 
     const handleTouchStart = (e: TouchEvent) => {
+      touchesDown = e.touches.length
       if (e.touches.length === 2) {
         const dx = e.touches[0].clientX - e.touches[1].clientX
         const dy = e.touches[0].clientY - e.touches[1].clientY
@@ -273,22 +310,43 @@ export function Canvas() {
       }
     }
 
-    const handleTouchEnd = () => {
+    const handleTouchEnd = (e: TouchEvent) => {
+      touchesDown = e.touches.length
       lastTouchDist = 0
       isPanning = false
     }
 
     canvas.addEventListener('wheel', handleWheel, { passive: false })
+    canvas.addEventListener('gesturestart', handleGestureStart, { passive: false })
+    canvas.addEventListener('gesturechange', handleGestureChange, { passive: false })
     canvas.addEventListener('touchstart', handleTouchStart, { passive: true })
     canvas.addEventListener('touchmove', handleTouchMove, { passive: false })
     canvas.addEventListener('touchend', handleTouchEnd, { passive: true })
+    canvas.addEventListener('touchcancel', handleTouchEnd, { passive: true })
 
     return () => {
       canvas.removeEventListener('wheel', handleWheel)
+      canvas.removeEventListener('gesturestart', handleGestureStart)
+      canvas.removeEventListener('gesturechange', handleGestureChange)
       canvas.removeEventListener('touchstart', handleTouchStart)
       canvas.removeEventListener('touchmove', handleTouchMove)
       canvas.removeEventListener('touchend', handleTouchEnd)
+      canvas.removeEventListener('touchcancel', handleTouchEnd)
     }
+  }, [])
+
+  // Zoom commands for the native Mac app's View menu (⌘+ / ⌘− / ⌘0).
+  useEffect(() => {
+    window.__rawEditorZoom = (action) => {
+      const store = useEditorStore.getState()
+      if (action === 'fit') {
+        store.setZoom(1)
+        store.setPan(0, 0)
+      } else {
+        store.setZoom(store.zoom * (action === 'in' ? 1.25 : 0.8))
+      }
+    }
+    return () => { delete window.__rawEditorZoom }
   }, [])
 
   // Long press for before/after

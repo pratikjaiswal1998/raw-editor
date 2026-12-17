@@ -16,3 +16,8 @@ interface Window {
 interface Window {
   __rawEditorOpenFile?: (file: File) => Promise<void>
 }
+
+// Set by Canvas; called by the native macOS wrapper's View menu.
+interface Window {
+  __rawEditorZoom?: (action: 'in' | 'out' | 'fit') => void
+}

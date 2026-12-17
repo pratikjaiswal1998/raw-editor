@@ -81,18 +81,24 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
         webView = WKWebView(frame: .zero, configuration: config)
         webView.isInspectable = true
 
+        // A real title bar (not full-size content): the traffic lights get their
+        // own strip instead of sitting on top of the web toolbar's Open button,
+        // and the window can be dragged / double-click-zoomed by it. It's
+        // transparent over a background matching the toolbar (--bg-secondary),
+        // so it reads as one dark header.
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.title = "RAW Editor"
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 1)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(srgbRed: 0x1E / 255, green: 0x1E / 255, blue: 0x21 / 255, alpha: 1)
         window.minSize = NSSize(width: 800, height: 560)
         window.contentView = webView
-        window.setFrameAutosaveName("RAWEditorMainWindow")
-        if !window.setFrameUsingName("RAWEditorMainWindow") { window.center() }
+        window.collectionBehavior.insert(.fullScreenPrimary)
         super.init(window: window)
+        placeWindow(window)
 
         webView.uiDelegate = self
         webView.navigationDelegate = self
@@ -101,6 +107,31 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    // First launch: 85% of the screen's usable area (menu bar and Dock
+    // excluded), centred — so it suits both a laptop and a big external
+    // display. Later launches restore the last frame, clamped back on screen
+    // in case the display it was on is gone or smaller.
+    private func placeWindow(_ window: NSWindow) {
+        let autosaveName = "RAWEditorWindow"
+        window.setFrameAutosaveName(autosaveName)
+        let restored = window.setFrameUsingName(autosaveName)
+        guard let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+        var frame = window.frame
+        if !restored {
+            frame.size = NSSize(width: (visible.width * 0.85).rounded(), height: (visible.height * 0.85).rounded())
+            frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
+        }
+        frame.size.width = min(max(frame.width, window.minSize.width), visible.width)
+        frame.size.height = min(max(frame.height, window.minSize.height), visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        window.setFrame(frame, display: false)
+    }
+
+    func zoomImage(_ action: String) {
+        webView.evaluateJavaScript("window.__rawEditorZoom && window.__rawEditorZoom('\(action)')", completionHandler: nil)
+    }
 
     // Open a file from Finder: serve it through the scheme handler and let the
     // page fetch it into a File, then run the normal open pipeline.
@@ -238,9 +269,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // JSON status file (<out>.json) after 25 s, then quits.
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count, let controller {
             let out = URL(fileURLWithPath: args[i + 1])
+            // Optional `--eval <js>`: run in the page 5 s before the snapshot
+            if let e = args.firstIndex(of: "--eval"), e + 1 < args.count {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                    controller.webView.evaluateJavaScript(args[e + 1], completionHandler: nil)
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
                 let js = """
                 JSON.stringify({
+                  openButton: (() => { const b = document.querySelector('.toolbar-btn--primary')?.getBoundingClientRect(); return b ? [b.left, b.top, b.width, b.height] : null })(),
+                  viewport: [innerWidth, innerHeight],
+                  zoomTransform: document.querySelector('.canvas-container canvas')?.style.transform ?? null,
+                  evalResult: window.__evalResult ?? null,
                   fileName: document.querySelector('.toolbar-filename')?.textContent ?? null,
                   loading: !!document.querySelector('.loading-overlay'),
                   canvas: (() => { const c = document.querySelector('.canvas-container canvas'); return c ? [c.width, c.height] : null })(),
@@ -248,7 +289,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 })
                 """
                 controller.webView.evaluateJavaScript(js) { result, error in
-                    let status = (result as? String) ?? "error: \(String(describing: error))"
+                    var status = (result as? String) ?? "error: \(String(describing: error))"
+                    if let window = controller.window {
+                        // Window geometry (points, window coords, origin bottom-left)
+                        func r(_ v: NSRect?) -> String { v.map { "[\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width)),\(Int($0.height))]" } ?? "null" }
+                        let close = window.standardWindowButton(.closeButton)
+                        let zoom = window.standardWindowButton(.zoomButton)
+                        let closeRect = close.flatMap { $0.superview?.convert($0.frame, to: nil) }
+                        let zoomRect = zoom.flatMap { $0.superview?.convert($0.frame, to: nil) }
+                        let webRect = controller.webView.convert(controller.webView.bounds, to: nil)
+                        status += "\n{\"window\":\(r(window.frame)),\"screenVisible\":\(r(window.screen?.visibleFrame)),\"web\":\(r(webRect)),\"close\":\(r(closeRect)),\"zoomBtn\":\(r(zoomRect)),\"movable\":\(window.isMovable)}"
+                        // Title bar strip as an image (the web content is drawn out of process, so it shows blank here)
+                        if let frameView = window.contentView?.superview,
+                           let rep = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) {
+                            frameView.cacheDisplay(in: frameView.bounds, to: rep)
+                            try? rep.representation(using: .png, properties: [:])?.write(to: out.deletingPathExtension().appendingPathExtension("frame.png"))
+                        }
+                    }
                     try? status.write(to: out.appendingPathExtension("json"), atomically: true, encoding: .utf8)
                     controller.webView.takeSnapshot(with: nil) { image, _ in
                         if let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
@@ -278,6 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func reloadPage(_ sender: Any?) { controller?.webView.reload() }
+    @objc func zoomInImage(_ sender: Any?) { controller?.zoomImage("in") }
+    @objc func zoomOutImage(_ sender: Any?) { controller?.zoomImage("out") }
+    @objc func zoomToFit(_ sender: Any?) { controller?.zoomImage("fit") }
 
     private func buildMenu() {
         let main = NSMenu()
@@ -310,6 +370,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomInImage(_:)), keyEquivalent: "+")
+        // ⌘= (no Shift) should zoom in too, like every other Mac app
+        let zoomInAlt = viewMenu.addItem(withTitle: "Zoom In", action: #selector(zoomInImage(_:)), keyEquivalent: "=")
+        zoomInAlt.isHidden = true
+        zoomInAlt.allowsKeyEquivalentWhenHidden = true
+        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(zoomOutImage(_:)), keyEquivalent: "-")
+        viewMenu.addItem(withTitle: "Fit in Window", action: #selector(zoomToFit(_:)), keyEquivalent: "0")
+        viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Reload", action: #selector(reloadPage(_:)), keyEquivalent: "r")
         viewMenu.items.last?.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
