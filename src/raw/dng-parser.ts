@@ -20,7 +20,7 @@ export async function parseDng(buffer: ArrayBuffer): Promise<RawImage> {
   const rawIfd = findRawIfd(ifds)
   if (!rawIfd) throw new Error('Could not find raw image data in DNG')
 
-  const metadata = extractMetadata(rawIfd, ifds[0], view, littleEndian)
+  const metadata = extractMetadata(rawIfd, ifds[0])
 
   // Try to decode raw data
   let imageData: Float32Array
@@ -58,149 +58,89 @@ export async function parseDng(buffer: ArrayBuffer): Promise<RawImage> {
   }
 }
 
-// Also support loading regular image files (JPEG, PNG) as fallback
-export async function loadImageFile(file: File): Promise<RawImage> {
-  const ext = file.name.toLowerCase().split('.').pop()
-
-  if (ext === 'dng') {
-    const buffer = await file.arrayBuffer()
-
-    // Try 1: Full raw DNG parsing
-    try {
-      return await parseDng(buffer)
-    } catch (e) {
-      console.warn('DNG raw decode failed:', e)
-    }
-
-    // Try 2: Extract embedded JPEG preview from DNG
-    try {
-      const jpegBlob = extractEmbeddedJpeg(buffer)
-      if (jpegBlob) {
-        console.log('Using embedded JPEG preview from DNG')
-        return await loadImageFromBlob(jpegBlob)
-      }
-    } catch (e) {
-      console.warn('DNG embedded JPEG extraction failed:', e)
-    }
-
-    throw new Error('Could not decode DNG file. The compression format may not be supported.')
-  }
-
-  return loadAsRegularImage(file)
-}
-
 // Extract the embedded JPEG preview from a DNG file
 export function extractEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
-  const data = new Uint8Array(buffer)
+  // Fast path: walk the TIFF directory and take the largest baseline-JPEG
+  // preview strip (Compression 6/7 + YCbCr/RGB, 3 samples). iPhone ProRAW
+  // stores a full-size preview in IFD0. This avoids scanning the whole file
+  // byte-by-byte and can't be fooled by FF D8 bytes inside other data
+  // (JPEG XL tiles, gain maps, depth/semantic mattes).
+  try {
+    const fromIfd = findPreviewFromIfds(buffer)
+    if (fromIfd) return fromIfd
+  } catch {
+    // Fall through to the byte scan
+  }
+  return scanForEmbeddedJpeg(buffer)
+}
 
-  // Scan for JPEG SOI/EOI markers to find embedded JPEG previews
-  // DNG files typically embed a full-size JPEG preview
-  // Strategy: find the largest JPEG blob in the file
-  const jpegSegments: { start: number; end: number; size: number }[] = []
+function findPreviewFromIfds(buffer: ArrayBuffer): Blob | null {
+  const view = new DataView(buffer)
+  const le = view.getUint16(0) === 0x4949
+  if (view.getUint16(2, le) !== 42) return null
+  const ifds = parseAllIfds(view, view.getUint32(4, le), le, buffer)
 
-  for (let i = 0; i < data.length - 1; i++) {
-    if (data[i] === 0xFF && data[i + 1] === 0xD8) {
-      // Found JPEG SOI - now find corresponding EOI
-      for (let j = i + 2; j < data.length - 1; j++) {
-        if (data[j] === 0xFF && data[j + 1] === 0xD9) {
-          const end = j + 2
-          jpegSegments.push({ start: i, end, size: end - i })
-          i = end // skip past this JPEG
-          break
-        }
-      }
+  let best: { offset: number; size: number; width: number; height: number } | null = null
+  const consider = (ifd: TiffIfd) => {
+    const e = ifd.entries
+    const compression = getNumericValue(e.get(TIFF_TAGS.Compression), 0)
+    const photometric = getNumericValue(e.get(TIFF_TAGS.PhotometricInterpretation), 0)
+    const spp = getNumericValue(e.get(TIFF_TAGS.SamplesPerPixel), 0)
+    if (compression !== 6 && compression !== 7) return
+    if (photometric !== 6 && photometric !== 2) return // YCbCr or RGB only — not raw/mattes
+    if (spp !== 3) return
+    const offsets = getNumericValues(e.get(TIFF_TAGS.StripOffsets))
+    const counts = getNumericValues(e.get(TIFF_TAGS.StripByteCounts))
+    if (offsets.length !== 1 || counts.length !== 1) return
+    const offset = offsets[0]
+    const size = counts[0]
+    if (offset + size > buffer.byteLength || size < 10240) return
+    // Must actually start with a JPEG SOI marker
+    if (view.getUint8(offset) !== 0xFF || view.getUint8(offset + 1) !== 0xD8) return
+    const width = getNumericValue(e.get(TIFF_TAGS.ImageWidth), 0)
+    const height = getNumericValue(e.get(TIFF_TAGS.ImageLength), 0)
+    if (!best || width * height > best.width * best.height) {
+      best = { offset, size, width, height }
     }
   }
+  for (const ifd of ifds) {
+    consider(ifd)
+    for (const sub of ifd.subIfds) consider(sub)
+  }
+  if (!best) return null
+  const { offset, size } = best
+  return new Blob([new Uint8Array(buffer, offset, size)], { type: 'image/jpeg' })
+}
 
-  if (jpegSegments.length === 0) return null
+// Fallback: scan for JPEG SOI/EOI markers and take the largest blob.
+function scanForEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
+  const data = new Uint8Array(buffer)
+  let bestStart = -1
+  let bestEnd = -1
+  const n = data.length - 1
 
-  // Use the largest JPEG (the full-size preview, not the thumbnail)
-  jpegSegments.sort((a, b) => b.size - a.size)
-  const best = jpegSegments[0]
+  // indexOf on 0xFF is native and much faster than a JS byte loop
+  let i = data.indexOf(0xFF)
+  while (i !== -1 && i < n) {
+    if (data[i + 1] === 0xD8) {
+      // Found JPEG SOI - now find corresponding EOI
+      let j = data.indexOf(0xFF, i + 2)
+      while (j !== -1 && j < n && data[j + 1] !== 0xD9) j = data.indexOf(0xFF, j + 1)
+      if (j === -1 || j >= n) break // no EOI after this SOI — nothing further can match either
+      const end = j + 2
+      if (end - i > bestEnd - bestStart) {
+        bestStart = i
+        bestEnd = end
+      }
+      i = data.indexOf(0xFF, end) // skip past this JPEG
+    } else {
+      i = data.indexOf(0xFF, i + 1)
+    }
+  }
 
   // Sanity check: JPEG should be at least 10KB to be a real preview
-  if (best.size < 10240) return null
-
-  const jpegData = buffer.slice(best.start, best.end)
-  return new Blob([jpegData], { type: 'image/jpeg' })
-}
-
-async function loadImageFromBlob(blob: Blob): Promise<RawImage> {
-  const url = URL.createObjectURL(blob)
-  try {
-    return await loadImageFromUrl(url)
-  } finally {
-    URL.revokeObjectURL(url)
-  }
-}
-
-async function loadImageFromUrl(url: string): Promise<RawImage> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = img.naturalWidth
-      canvas.height = img.naturalHeight
-      const ctx = canvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0)
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-
-      const pixels = imgData.data
-      const floats = new Float32Array(canvas.width * canvas.height * 4)
-      for (let i = 0; i < pixels.length; i += 4) {
-        floats[i] = srgbToLinear(pixels[i] / 255)
-        floats[i + 1] = srgbToLinear(pixels[i + 1] / 255)
-        floats[i + 2] = srgbToLinear(pixels[i + 2] / 255)
-        floats[i + 3] = 1.0
-      }
-
-      resolve({
-        data: floats,
-        width: canvas.width,
-        height: canvas.height,
-        metadata: createDefaultMetadata(canvas.width, canvas.height),
-      })
-    }
-    img.onerror = () => reject(new Error('Failed to decode image'))
-    img.src = url
-  })
-}
-
-async function loadAsRegularImage(file: File): Promise<RawImage> {
-  // Method 1: URL.createObjectURL + Image (most compatible)
-  const url = URL.createObjectURL(file)
-  try {
-    return await loadImageFromUrl(url)
-  } catch {
-    // Method 2: Try createImageBitmap as fallback
-    try {
-      const bitmap = await createImageBitmap(file)
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-      const ctx = canvas.getContext('2d')!
-      ctx.drawImage(bitmap, 0, 0)
-      const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height)
-
-      const pixels = imgData.data
-      const floats = new Float32Array(bitmap.width * bitmap.height * 4)
-      for (let i = 0; i < pixels.length; i += 4) {
-        floats[i] = srgbToLinear(pixels[i] / 255)
-        floats[i + 1] = srgbToLinear(pixels[i + 1] / 255)
-        floats[i + 2] = srgbToLinear(pixels[i + 2] / 255)
-        floats[i + 3] = 1.0
-      }
-
-      return {
-        data: floats,
-        width: bitmap.width,
-        height: bitmap.height,
-        metadata: createDefaultMetadata(bitmap.width, bitmap.height),
-      }
-    } catch {
-      throw new Error('Could not decode image file. Supported formats: JPEG, PNG, TIFF, DNG')
-    }
-  } finally {
-    URL.revokeObjectURL(url)
-  }
+  if (bestStart < 0 || bestEnd - bestStart < 10240) return null
+  return new Blob([data.subarray(bestStart, bestEnd)], { type: 'image/jpeg' })
 }
 
 export function srgbToLinear(c: number): number {
@@ -298,6 +238,8 @@ function parseIfd(view: DataView, offset: number, le: boolean, buffer: ArrayBuff
   return { entries, nextIfdOffset, subIfds }
 }
 
+const MAX_BYTE_TAG_VALUES = 4096
+
 function readTagValues(view: DataView, offset: number, type: number, count: number, le: boolean): number[] | string {
   if (type === 2) {
     // ASCII
@@ -307,6 +249,11 @@ function readTagValues(view: DataView, offset: number, type: number, count: numb
     }
     return String.fromCharCode(...bytes)
   }
+
+  // Large opaque byte blobs (MakerNote, ProfileGainTableMap, opcode lists,
+  // XMP…) are never read as numbers — skip materialising them as a JS array
+  // of hundreds of thousands of boxed numbers.
+  if ((type === 1 || type === 6 || type === 7) && count > MAX_BYTE_TAG_VALUES) return []
 
   const values: number[] = []
   const typeSize = TIFF_TYPE_SIZES[type] || 1
@@ -322,7 +269,7 @@ function readTagValues(view: DataView, offset: number, type: number, count: numb
       case 3: // SHORT
         values.push(view.getUint16(pos, le))
         break
-      case 4: // LONG
+      case 4: case 13: // LONG, IFD
         values.push(view.getUint32(pos, le))
         break
       case 5: // RATIONAL
@@ -393,7 +340,7 @@ function findRawIfd(ifds: TiffIfd[]): TiffIfd | null {
   return ifds.length > 0 ? ifds[0] : null
 }
 
-function extractMetadata(rawIfd: TiffIfd, mainIfd: TiffIfd, _view: DataView, _le: boolean): DngMetadata {
+function extractMetadata(rawIfd: TiffIfd, mainIfd: TiffIfd): DngMetadata {
   const e = rawIfd.entries
   const m = mainIfd.entries
 
@@ -699,6 +646,35 @@ function decodeLosslessJpegData(
   return new Int32Array(frameWidth * frameHeight * frameComponents)
 }
 
+// Huffman lookup: for every 16-bit window, the code length (high byte) and
+// symbol (low byte) that the canonical bit-by-bit decode would produce.
+// Entries of 0 mean "no code matched within 16 bits". Built by running the
+// reference loop once per window, so decoding is exactly equivalent — just
+// one table read per symbol instead of up to 16 single-bit reads.
+const huffLutCache = new Map<string, Uint16Array>()
+
+function getHuffmanLut(table: HuffmanTable): Uint16Array {
+  const key = `${table.maxCode.join(',')}|${table.minCode.join(',')}|${table.valPtr.join(',')}|${table.values.join(',')}`
+  let lut = huffLutCache.get(key)
+  if (lut) return lut
+  lut = new Uint16Array(65536)
+  const { maxCode, valPtr, minCode, values } = table
+  for (let w = 0; w < 65536; w++) {
+    let code = 0
+    for (let len = 1; len <= 16; len++) {
+      code = (code << 1) | ((w >> (16 - len)) & 1)
+      if (code <= maxCode[len]) {
+        const sym = values[valPtr[len] + (code - minCode[len])] ?? 0
+        lut[w] = (len << 8) | sym
+        break
+      }
+    }
+  }
+  if (huffLutCache.size > 32) huffLutCache.clear()
+  huffLutCache.set(key, lut)
+  return lut
+}
+
 function decodeScanData(
   data: Uint8Array, startPos: number,
   width: number, height: number, components: number,
@@ -706,45 +682,58 @@ function decodeScanData(
   huffTables: HuffmanTable[],
 ): Int32Array {
   const output = new Int32Array(width * height * components)
-  let bitBuffer = 0
-  let bitsInBuffer = 0
+  const dataLen = data.length
   let pos = startPos
 
-  function nextBit(): number {
-    if (bitsInBuffer === 0) {
-      if (pos >= data.length) return 0
-      bitBuffer = data[pos++]
-      if (bitBuffer === 0xFF && pos < data.length && data[pos] === 0x00) {
-        pos++ // skip stuff byte
+  // Bit accumulator: the low `accBits` bits of `acc` are unread, MSB first.
+  // Bytes are pulled with the same 0xFF 0x00 un-stuffing rule as before;
+  // past the end of data we feed zeros (the old reader returned 0 bits).
+  let acc = 0
+  let accBits = 0
+
+  const fill = (): void => {
+    while (accBits <= 24) {
+      let byte = 0
+      if (pos < dataLen) {
+        byte = data[pos++]
+        if (byte === 0xFF && pos < dataLen && data[pos] === 0x00) pos++ // skip stuff byte
       }
-      bitsInBuffer = 8
+      acc = ((acc << 8) | byte) >>> 0
+      accBits += 8
     }
-    bitsInBuffer--
-    return (bitBuffer >> bitsInBuffer) & 1
   }
 
-  function readBits(n: number): number {
-    let value = 0
-    for (let i = 0; i < n; i++) {
-      value = (value << 1) | nextBit()
+  const readBits = (n: number): number => {
+    if (n === 0) return 0
+    if (n > 16) {
+      // Only reachable with malformed tables; mirror the old bit-at-a-time math
+      let value = 0
+      for (let i = 0; i < n; i++) value = (value << 1) | readBits(1)
+      return value
     }
-    return value
+    if (accBits < n) fill()
+    accBits -= n
+    return (acc >>> accBits) & ((1 << n) - 1)
   }
 
-  function decodeHuffman(table: HuffmanTable): number {
-    let code = 0
-    for (let len = 1; len <= 16; len++) {
-      code = (code << 1) | nextBit()
-      if (code <= table.maxCode[len]) {
-        const idx = table.valPtr[len] + (code - table.minCode[len])
-        return table.values[idx]
-      }
-    }
-    return 0
+  // Per-component Huffman LUTs (same table choice as before: min(c, last))
+  const luts: (Uint16Array | null)[] = []
+  for (let c = 0; c < components; c++) {
+    const table = huffTables[Math.min(c, huffTables.length - 1)]
+    luts.push(table ? getHuffmanLut(table) : null)
   }
 
-  function decodeDifference(table: HuffmanTable): number {
-    const category = decodeHuffman(table)
+  const decodeDifference = (lut: Uint16Array): number => {
+    if (accBits < 16) fill()
+    const entry = lut[(acc >>> (accBits - 16)) & 0xFFFF]
+    let category: number
+    if (entry === 0) {
+      accBits -= 16 // no code within 16 bits: old decoder consumed 16 bits, returned 0
+      category = 0
+    } else {
+      accBits -= entry >> 8
+      category = entry & 0xFF
+    }
     if (category === 0) return 0
     const bits = readBits(category)
     // Sign extend
@@ -755,30 +744,34 @@ function decodeScanData(
   }
 
   const initialPredictor = 1 << (precision - pointTransform - 1)
+  const mask = (1 << precision) - 1
+  const rowStride = width * components
 
   for (let y = 0; y < height; y++) {
+    const rowBase = y * rowStride
     for (let x = 0; x < width; x++) {
+      const pixBase = rowBase + x * components
       for (let c = 0; c < components; c++) {
-        const tableIdx = Math.min(c, huffTables.length - 1)
-        const table = huffTables[tableIdx]
-        if (!table) {
-          output[(y * width + x) * components + c] = 0
+        const idx = pixBase + c
+        const lut = luts[c]
+        if (!lut) {
+          output[idx] = 0
           continue
         }
 
-        const diff = decodeDifference(table)
+        const diff = decodeDifference(lut)
         let pred: number
 
         if (x === 0 && y === 0) {
           pred = initialPredictor
         } else if (y === 0) {
-          pred = output[(y * width + x - 1) * components + c]
+          pred = output[idx - components]
         } else if (x === 0) {
-          pred = output[((y - 1) * width + x) * components + c]
+          pred = output[idx - rowStride]
         } else {
-          const ra = output[(y * width + x - 1) * components + c] // left
-          const rb = output[((y - 1) * width + x) * components + c] // above
-          const rc = output[((y - 1) * width + x - 1) * components + c] // upper-left
+          const ra = output[idx - components] // left
+          const rb = output[idx - rowStride] // above
+          const rc = output[idx - rowStride - components] // upper-left
 
           switch (predictor) {
             case 1: pred = ra; break
@@ -792,7 +785,7 @@ function decodeScanData(
           }
         }
 
-        output[(y * width + x) * components + c] = (pred + diff) & ((1 << precision) - 1)
+        output[idx] = (pred + diff) & mask
       }
     }
   }

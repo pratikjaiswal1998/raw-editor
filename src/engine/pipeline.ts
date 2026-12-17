@@ -1,5 +1,5 @@
 import { createProgram, VERTEX_SHADER } from './shader-compiler'
-import { createFloatTexture, createMaskTexture, createFramebuffer, updateMaskTexture, type Framebuffer } from './textures'
+import { createFloatTexture, createMaskTexture, createWhiteMaskTexture, createFramebuffer, updateMaskTexture, type Framebuffer } from './textures'
 import type { GlobalAdjustments } from '../state/types'
 import type { MaskAdjustments } from '../masks/types'
 import layerAdjustmentsShader from './shaders/layer-adjustments.glsl?raw'
@@ -102,10 +102,9 @@ export class RenderPipeline {
     this.adjustFbo = createFramebuffer(gl, width, height)
     this.composeFbo = createFramebuffer(gl, width, height)
 
-    // Create a default all-white mask (for no-mask composite pass)
-    const maskData = new Uint8Array(width * height).fill(255)
-    if (this.defaultMaskTexture) gl.deleteTexture(this.defaultMaskTexture)
-    this.defaultMaskTexture = createMaskTexture(gl, width, height, maskData)
+    // Default all-white mask (for no-mask composite pass). Size-independent,
+    // so it's created once and kept across image loads.
+    if (!this.defaultMaskTexture) this.defaultMaskTexture = createWhiteMaskTexture(gl)
 
     // Clear per-layer mask textures
     for (const tex of this.maskTextures) gl.deleteTexture(tex)
@@ -130,8 +129,9 @@ export class RenderPipeline {
       }
     }
 
-    // Store copies for full-res export
-    this.maskLayerData = layers.map((l) => new Uint8Array(l))
+    // Keep references for full-res export. The rasters are transferred to us
+    // from the mask worker and never mutated afterwards, so no copy is needed.
+    this.maskLayerData = layers
   }
 
   render(
@@ -318,8 +318,7 @@ export class RenderPipeline {
 
     if (numLayers === 0) {
       // No masks — finalize with sRGB + sharpening
-      const defaultMask = createMaskTexture(gl, this.imageWidth, this.imageHeight,
-        new Uint8Array(this.imageWidth * this.imageHeight).fill(255))
+      const defaultMask = createWhiteMaskTexture(gl)
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
       gl.viewport(0, 0, this.imageWidth, this.imageHeight)
@@ -360,8 +359,15 @@ export class RenderPipeline {
       }
     }
 
-    // Cleanup export resources
+    // Cleanup export resources. The drawing buffer is preserved, so the
+    // returned canvas stays encodable after the intermediates are freed.
     for (const tex of exportMaskTextures) gl.deleteTexture(tex)
+    gl.deleteTexture(origTex)
+    gl.deleteFramebuffer(adjFbo.fbo)
+    gl.deleteTexture(adjFbo.texture)
+    gl.deleteProgram(adjProg)
+    gl.deleteProgram(compProg)
+    gl.deleteVertexArray(vao)
 
     return exportCanvas
   }

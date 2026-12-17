@@ -13,9 +13,7 @@ export function createFloatTexture(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
 
-  // Try RGBA16F first (better compatibility), fallback to RGBA32F
-  const ext = gl.getExtension('EXT_color_buffer_float')
-  if (!ext) {
+  if (!gl.getExtension('EXT_color_buffer_float')) {
     console.warn('EXT_color_buffer_float not available')
   }
 
@@ -36,8 +34,18 @@ export function createEmptyTexture(
 // Expand single-channel mask data to RGBA for maximum GPU compatibility.
 // R8 textures have known driver bugs on some mobile GPUs (Mali, Adreno)
 // where normalized reads fail for 0/255 boundary values.
+// The RGBA staging buffer is reused across uploads: mask drags re-upload
+// every frame, and a fresh 32 MB allocation per upload (8 MP image) churns
+// the GC. texImage2D copies synchronously, so reuse is safe.
+let rgbaScratch: Uint8Array | null = null
+
 function expandMaskToRGBA(data: Uint8Array | null, size: number): Uint8Array {
-  const rgba = new Uint8Array(size * 4)
+  if (!rgbaScratch || rgbaScratch.length !== size * 4) {
+    rgbaScratch = new Uint8Array(size * 4)
+  } else if (!data) {
+    rgbaScratch.fill(0)
+  }
+  const rgba = rgbaScratch
   if (data) {
     for (let i = 0; i < size; i++) {
       const v = data[i]
@@ -111,4 +119,19 @@ export function createFramebuffer(
   gl.bindFramebuffer(gl.FRAMEBUFFER, null)
 
   return { fbo, texture }
+}
+
+// A 1×1 opaque white mask. With CLAMP_TO_EDGE + LINEAR it samples as 1.0
+// everywhere, exactly like a full-size all-white mask, without allocating
+// and uploading width×height×4 bytes.
+export function createWhiteMaskTexture(gl: WebGL2RenderingContext): WebGLTexture {
+  const tex = gl.createTexture()
+  if (!tex) throw new Error('Failed to create texture')
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]))
+  return tex
 }

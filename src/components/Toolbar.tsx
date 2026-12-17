@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { useEditorStore } from '../state/editor-store'
 import { triggerFileInput } from '../utils/file-io'
 import { saveRecentFile } from '../utils/recent-files'
@@ -33,7 +34,16 @@ const WORKER_TIMEOUT = 30_000 // 30s timeout
 function processFileInWorker(file: File): Promise<{ data: Float32Array; width: number; height: number; orientation: number }> {
   return new Promise((resolve, reject) => {
     const worker = getRawWorker()
+    // On timeout, kill the worker: otherwise it keeps decoding in the
+    // background (burning CPU and holding hundreds of MB) while the
+    // main-thread fallback runs, and its late reply could be mistaken for the
+    // answer to the next open. A fresh worker is created on the next open.
+    const discardWorker = () => {
+      worker.terminate()
+      if (rawWorker === worker) rawWorker = null
+    }
     const timer = setTimeout(() => {
+      discardWorker()
       reject(new Error('timeout'))
     }, WORKER_TIMEOUT)
 
@@ -47,6 +57,7 @@ function processFileInWorker(file: File): Promise<{ data: Float32Array; width: n
     }
     worker.onerror = (err) => {
       clearTimeout(timer)
+      discardWorker()
       reject(new Error(err.message || 'Worker error'))
     }
     file.arrayBuffer().then((buffer) => {
@@ -99,6 +110,43 @@ export function Toolbar() {
   const toggleHistogram = useEditorStore((s) => s.toggleHistogram)
   const rotateImage = useEditorStore((s) => s.rotateImage)
 
+  const loadFile = async (file: File, handle: FileSystemFileHandle | null) => {
+    // Only show loading AFTER user has selected a file
+    setLoading(true)
+
+    const storeBefore = useEditorStore.getState()
+    const isRestore = file.name === storeBefore.fileName && storeBefore.originalImage === null
+
+    let result: { data: Float32Array; width: number; height: number; orientation: number }
+    try {
+      result = await processFileInWorker(file)
+    } catch {
+      // Worker failed or timed out — fall back to main thread
+      result = await processFileOnMainThread(file)
+    }
+    setImage(result.data, result.width, result.height, file.name)
+
+    let finalRotation = isRestore ? storeBefore.rotation : 0
+    if (!isRestore) {
+      const autoRotation = exifOrientationToRotation(result.orientation)
+      if (autoRotation !== 0) {
+        useEditorStore.setState({ rotation: autoRotation })
+        finalRotation = autoRotation
+      }
+    }
+
+    // Save/update recent entry
+    const storeAfter = useEditorStore.getState()
+    await saveRecentFile({
+      fileName: file.name,
+      openedAt: Date.now(),
+      handle,
+      adjustments: isRestore ? storeBefore.adjustments : storeAfter.adjustments,
+      masks: isRestore ? storeBefore.masks : [],
+      rotation: finalRotation,
+    })
+  }
+
   const handleOpen = async () => {
     try {
       let file: File
@@ -119,46 +167,31 @@ export function Toolbar() {
         file = f
       }
 
-      // Only show loading AFTER user has selected a file
-      setLoading(true)
-
-      const storeBefore = useEditorStore.getState()
-      const isRestore = file.name === storeBefore.fileName && storeBefore.originalImage === null
-
-      let result: { data: Float32Array; width: number; height: number; orientation: number }
-      try {
-        result = await processFileInWorker(file)
-      } catch {
-        // Worker failed or timed out — fall back to main thread
-        result = await processFileOnMainThread(file)
-      }
-      setImage(result.data, result.width, result.height, file.name)
-
-      let finalRotation = isRestore ? storeBefore.rotation : 0
-      if (!isRestore) {
-        const autoRotation = exifOrientationToRotation(result.orientation)
-        if (autoRotation !== 0) {
-          useEditorStore.setState({ rotation: autoRotation })
-          finalRotation = autoRotation
-        }
-      }
-
-      // Save/update recent entry
-      const storeAfter = useEditorStore.getState()
-      await saveRecentFile({
-        fileName: file.name,
-        openedAt: Date.now(),
-        handle,
-        adjustments: isRestore ? storeBefore.adjustments : storeAfter.adjustments,
-        masks: isRestore ? storeBefore.masks : [],
-        rotation: finalRotation,
-      })
+      await loadFile(file, handle)
     } catch (e) {
       alert(`Failed to load image: ${e instanceof Error ? e.message : e}`)
     } finally {
       setLoading(false)
     }
   }
+
+  // Native Mac wrapper hook: when a file is opened from Finder ("Open With",
+  // drag onto the Dock icon), the app hands the File over through this.
+  // Absent in normal browsers — nothing calls it there.
+  const loadFileRef = useRef(loadFile)
+  loadFileRef.current = loadFile
+  useEffect(() => {
+    window.__rawEditorOpenFile = async (file: File) => {
+      try {
+        await loadFileRef.current(file, null)
+      } catch (e) {
+        alert(`Failed to load image: ${e instanceof Error ? e.message : e}`)
+      } finally {
+        useEditorStore.getState().setLoading(false)
+      }
+    }
+    return () => { delete window.__rawEditorOpenFile }
+  }, [])
 
   return (
     <div className="toolbar">

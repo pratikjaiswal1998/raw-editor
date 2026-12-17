@@ -95,4 +95,5 @@ export const TIFF_TYPE_SIZES: Record<number, number> = {
   10: 8, // SRATIONAL
   11: 4, // FLOAT
   12: 8, // DOUBLE
+  13: 4, // IFD (SubIFDs are sometimes typed this way)
 }

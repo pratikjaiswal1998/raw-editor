@@ -31,6 +31,10 @@ export function Canvas() {
   // feel snappy on large (8MP+) images.
   const workerBusyRef = useRef(false)
   const pendingPayloadRef = useRef<MaskPayload | null>(null)
+  // Geometry signature of the last rasterized mask set. Mask *adjustment*
+  // edits (exposure, HSL… on a mask) also replace the `masks` array, but they
+  // don't change any raster — skip re-rasterizing and re-uploading then.
+  const maskGeometryKeyRef = useRef<string | null>(null)
 
   const originalImage = useEditorStore((s) => s.originalImage)
   const fileName = useEditorStore((s) => s.fileName)
@@ -56,6 +60,9 @@ export function Canvas() {
   useEffect(() => {
     if (!pipeline || !originalImage) return
     pipeline.uploadImage(originalImage, imageWidth, imageHeight)
+    // uploadImage drops all mask layers, so the mask effect below (which runs
+    // after this one) must rasterize again even if the geometry is unchanged.
+    maskGeometryKeyRef.current = null
   }, [originalImage, imageWidth, imageHeight])
 
   // Helper: send a payload to the worker, coalescing if one is already in flight
@@ -106,15 +113,21 @@ export function Canvas() {
     if (enabledMasks.length === 0) {
       // Clear any in-flight/pending work, then immediately drop mask layers
       pendingPayloadRef.current = null
+      maskGeometryKeyRef.current = null
       pipeline.updateMaskLayers([])
       return
     }
 
-    postMaskPayload({
+    const payload: MaskPayload = {
       masks: enabledMasks.map((m) => ({ shape: m.shape, inverted: m.inverted })),
       width: imageWidth,
       height: imageHeight,
-    })
+    }
+    const key = JSON.stringify(payload)
+    if (key === maskGeometryKeyRef.current) return
+    maskGeometryKeyRef.current = key
+
+    postMaskPayload(payload)
   }, [masks, imageWidth, imageHeight, originalImage, postMaskPayload])
 
   // Render loop — reads from store directly to avoid closure dependencies
@@ -171,8 +184,20 @@ export function Canvas() {
     // Render once immediately
     const frame = requestAnimationFrame(render)
 
-    // Subscribe to store changes and re-render
-    const unsub = useEditorStore.subscribe(() => {
+    // Re-render only when something the GPU pass reads changes — not on
+    // UI-only updates (active tab, loading flag, history, histogram toggle,
+    // active mask selection, pan which is a CSS transform).
+    const unsub = useEditorStore.subscribe((s, prev) => {
+      if (
+        s.originalImage === prev.originalImage &&
+        s.imageWidth === prev.imageWidth &&
+        s.imageHeight === prev.imageHeight &&
+        s.adjustments === prev.adjustments &&
+        s.masks === prev.masks &&
+        s.rotation === prev.rotation &&
+        s.zoom === prev.zoom &&
+        s.showBeforeAfter === prev.showBeforeAfter
+      ) return
       cancelAnimationFrame(rafRef.current)
       rafRef.current = requestAnimationFrame(render)
     })

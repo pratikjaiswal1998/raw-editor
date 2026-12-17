@@ -47,3 +47,13 @@ Everything runs 100% in your browser. No images are uploaded anywhere. The app n
 - Zustand for state management
 - Web Workers for off-thread image decoding and mask rasterization
 - PWA with offline support
+
+## macOS app
+
+`macos/` wraps the built web app in a small native Swift/WKWebView app
+(Apple Silicon, macOS 14+): native Open/Save panels, export downloads, and
+"Open With" from Finder for DNG/JPEG/HEIC and friends.
+
+```bash
+./macos/build-app.sh --install   # builds dist/, the app bundle and icon, installs to /Applications
+```

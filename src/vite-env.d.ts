@@ -10,3 +10,9 @@ declare module '*.glsl?raw' {
 interface Window {
   showOpenFilePicker?: typeof showOpenFilePicker
 }
+
+// Set by the Toolbar; called by the native macOS wrapper to open a file
+// handed over from Finder.
+interface Window {
+  __rawEditorOpenFile?: (file: File) => Promise<void>
+}
