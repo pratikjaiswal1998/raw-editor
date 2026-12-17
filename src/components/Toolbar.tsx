@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { useEditorStore } from '../state/editor-store'
 import { triggerFileInput } from '../utils/file-io'
-import { saveRecentFile } from '../utils/recent-files'
+import { getRecentFile, saveRecentFile } from '../utils/recent-files'
+import { markEditBaseline, persistCurrentEdits } from '../utils/recent-edits'
 import { RecentDropdown } from './RecentDropdown'
 import { SRGB_TO_LINEAR_LUT } from '../raw/dng-parser'
 import type { WorkerResponse } from '../raw/raw-worker'
@@ -99,6 +100,27 @@ async function processFileOnMainThread(file: File): Promise<{ data: Float32Array
   return { data: floats, width: w, height: h, orientation: 1 }
 }
 
+// Loads run one at a time and only the newest waiting request runs. Arrow-key
+// browsing can ask for several photos a second; overlapping loads would share
+// the worker (one photo's pixels could land under another's name), and a
+// superseded request is dropped before it even reads its file.
+let loadQueue: Promise<void> = Promise.resolve()
+let latestLoad = 0
+
+function enqueueLoad(job: () => Promise<void>): Promise<void> {
+  const ticket = ++latestLoad
+  const run = loadQueue.then(async () => {
+    if (ticket !== latestLoad) return
+    try {
+      await job()
+    } finally {
+      if (ticket === latestLoad) useEditorStore.getState().setLoading(false)
+    }
+  })
+  loadQueue = run.catch(() => {})
+  return run
+}
+
 export function Toolbar() {
   const fileName = useEditorStore((s) => s.fileName)
   const setImage = useEditorStore((s) => s.setImage)
@@ -110,12 +132,16 @@ export function Toolbar() {
   const toggleHistogram = useEditorStore((s) => s.toggleHistogram)
   const rotateImage = useEditorStore((s) => s.rotateImage)
 
-  const loadFile = async (file: File, handle: FileSystemFileHandle | null) => {
+  // `browse`: reached with the arrow keys. The current photo stays on screen
+  // (no full-window overlay) until the next one is decoded, a photo that was
+  // edited before comes back with its edits, and untouched photos aren't
+  // added to Recent.
+  const loadFile = async (file: File, handle: FileSystemFileHandle | null, browse = false) => {
     // Only show loading AFTER user has selected a file
-    setLoading(true)
+    if (!browse) setLoading(true)
 
     const storeBefore = useEditorStore.getState()
-    const isRestore = file.name === storeBefore.fileName && storeBefore.originalImage === null
+    const isRestore = !browse && file.name === storeBefore.fileName && storeBefore.originalImage === null
 
     let result: { data: Float32Array; width: number; height: number; orientation: number }
     try {
@@ -124,6 +150,20 @@ export function Toolbar() {
       // Worker failed or timed out — fall back to main thread
       result = await processFileOnMainThread(file)
     }
+
+    // The editor auto-saves 2 s after the last change: save the outgoing
+    // photo's latest edits now, before it's replaced. Saving must never keep
+    // the next photo from showing.
+    await persistCurrentEdits().catch(() => {})
+
+    const saved = browse ? await getRecentFile(file.name).catch(() => undefined) : undefined
+    if (saved) {
+      useEditorStore.getState().restoreImage(result.data, result.width, result.height, saved)
+      markEditBaseline()
+      await saveRecentFile({ ...saved, openedAt: Date.now() }).catch(() => {})
+      return
+    }
+
     setImage(result.data, result.width, result.height, file.name)
 
     let finalRotation = isRestore ? storeBefore.rotation : 0
@@ -134,6 +174,8 @@ export function Toolbar() {
         finalRotation = autoRotation
       }
     }
+    markEditBaseline()
+    if (browse) return
 
     // Save/update recent entry
     const storeAfter = useEditorStore.getState()
@@ -167,30 +209,28 @@ export function Toolbar() {
         file = f
       }
 
-      await loadFile(file, handle)
+      await enqueueLoad(() => loadFile(file, handle))
     } catch (e) {
       alert(`Failed to load image: ${e instanceof Error ? e.message : e}`)
-    } finally {
-      setLoading(false)
     }
   }
 
-  // Native Mac wrapper hook: when a file is opened from Finder ("Open With",
-  // drag onto the Dock icon), the app hands the File over through this.
+  // Native Mac wrapper hook: opens a file the app serves at `url` — one
+  // opened from Finder ("Open With", the Dock icon, File ▸ Open…) or, with
+  // `browse`, the next/previous photo in its folder (arrow keys).
   // Absent in normal browsers — nothing calls it there.
   const loadFileRef = useRef(loadFile)
   loadFileRef.current = loadFile
   useEffect(() => {
-    window.__rawEditorOpenFile = async (file: File) => {
-      try {
-        await loadFileRef.current(file, null)
-      } catch (e) {
+    window.__rawEditorOpenURL = (url, name, browse) =>
+      enqueueLoad(async () => {
+        const res = await fetch(url)
+        if (!res.ok) throw new Error(`couldn't read ${name}`)
+        await loadFileRef.current(new File([await res.blob()], name), null, browse)
+      }).catch((e) => {
         alert(`Failed to load image: ${e instanceof Error ? e.message : e}`)
-      } finally {
-        useEditorStore.getState().setLoading(false)
-      }
-    }
-    return () => { delete window.__rawEditorOpenFile }
+      })
+    return () => { delete window.__rawEditorOpenURL }
   }, [])
 
   return (

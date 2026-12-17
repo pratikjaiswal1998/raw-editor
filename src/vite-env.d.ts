@@ -11,10 +11,16 @@ interface Window {
   showOpenFilePicker?: typeof showOpenFilePicker
 }
 
-// Set by the Toolbar; called by the native macOS wrapper to open a file
-// handed over from Finder.
+// Set by the Toolbar; called by the native macOS wrapper to open a file it
+// serves at `url` (from Finder, or the next/previous photo with `browse`).
 interface Window {
-  __rawEditorOpenFile?: (file: File) => Promise<void>
+  __rawEditorOpenURL?: (url: string, name: string, browse: boolean) => Promise<void>
+}
+
+// Only inside the native macOS wrapper: arrow keys ask it for the previous
+// (-1) or next (1) photo in the current photo's folder.
+interface Window {
+  webkit?: { messageHandlers?: { rawEditorBrowse?: { postMessage: (step: number) => void } } }
 }
 
 // Set by Canvas; called by the native macOS wrapper's View menu.

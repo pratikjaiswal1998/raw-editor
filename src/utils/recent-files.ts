@@ -76,16 +76,27 @@ export async function getRecentFiles(): Promise<RecentFile[]> {
   return all.sort((a, b) => b.openedAt - a.openedAt)
 }
 
+export async function getRecentFile(fileName: string): Promise<RecentFile | undefined> {
+  const db = await openDb()
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(fileName)
+    req.onsuccess = () => resolve(req.result as RecentFile | undefined)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+/** Updates the saved settings of an existing entry; false if there is none. */
 export async function updateRecentFileSettings(
   fileName: string,
   settings: Pick<RecentFile, 'adjustments' | 'masks' | 'rotation'>,
-): Promise<void> {
+): Promise<boolean> {
   const db = await openDb()
   const all = await idbGetAll(db)
   const existing = all.find((f) => f.fileName === fileName)
   if (existing) {
     await idbPut(db, { ...existing, ...settings })
   }
+  return !!existing
 }
 
 export async function deleteRecentFile(fileName: string): Promise<void> {

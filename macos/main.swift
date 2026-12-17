@@ -2,8 +2,8 @@
 // Hosts the built web app (dist/) in a WKWebView, served from inside the app
 // bundle through a custom URL scheme so module workers, IndexedDB and
 // sessionStorage get a stable origin. Adds what a browser tab would give:
-// file open panel, downloads (Save panel), alert/confirm, and "Open With"
-// from Finder for DNG/JPEG/etc.
+// file open panel, downloads (Save panel), alert/confirm, "Open With"
+// from Finder for DNG/JPEG/etc., and arrow keys to step through the photo's folder.
 
 import AppKit
 import UniformTypeIdentifiers
@@ -19,12 +19,20 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
     let root: URL
     private let lock = NSLock()
     private var externalFiles: [String: URL] = [:]
+    private var externalOrder: [String] = []
 
     init(root: URL) { self.root = root }
 
     func registerExternal(_ url: URL) -> String {
         let token = UUID().uuidString
-        lock.lock(); externalFiles[token] = url; lock.unlock()
+        lock.lock()
+        externalFiles[token] = url
+        // Browsing registers a file per arrow press, and the page skips the
+        // ones a newer press supersedes, so they're never fetched (which is
+        // what removes a token): keep only the newest few.
+        externalOrder.append(token)
+        while externalOrder.count > 32 { externalFiles.removeValue(forKey: externalOrder.removeFirst()) }
+        lock.unlock()
         return token
     }
 
@@ -64,13 +72,77 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
+// MARK: - Folder browsing (arrow keys)
+
+/// Steps through the image files in the current photo's folder, in Finder's
+/// name order. Its state lives on a serial queue, so quick key presses resolve
+/// in order and reading a big (or permission-gated) folder never blocks the UI.
+final class FolderBrowser {
+    enum Outcome { case file(URL), end, unreadable(folder: URL, Error) }
+
+    /// What the web Open button accepts (ACCEPT_STRING in Toolbar.tsx).
+    static let extensions: Set<String> = ["dng", "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "webp", "avif", "bmp", "gif", "svg"]
+
+    private let queue = DispatchQueue(label: "RAWEditor.FolderBrowser")
+    private var current: URL?
+
+    func setCurrent(_ url: URL) { queue.async { self.current = url } }
+
+    /// The file `step` (±1) away from the last one, or `.end` past either end
+    /// of the folder (or with nothing open). Calls back on the main queue.
+    func step(_ step: Int, completion: @escaping (Outcome) -> Void) {
+        queue.async {
+            let outcome = self.resolve(step)
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    private func resolve(_ step: Int) -> Outcome {
+        guard let current else { return .end }
+        let folder = current.deletingLastPathComponent()
+        let names: [String]
+        do {
+            names = try FileManager.default
+                .contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+                .filter { Self.extensions.contains($0.pathExtension.lowercased())
+                    && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                .map(\.lastPathComponent)
+        } catch {
+            return .unreadable(folder: folder, error)
+        }
+        // Nearest name after (or before) the current one, so this still works
+        // if the current file was renamed or deleted meanwhile.
+        let name = current.lastPathComponent
+        let before = { (a: String, b: String) in a.localizedStandardCompare(b) == .orderedAscending }
+        let target = step > 0
+            ? names.filter { before(name, $0) }.min(by: before)
+            : names.filter { before($0, name) }.max(by: before)
+        guard let target else { return .end }
+        let url = folder.appendingPathComponent(target)
+        self.current = url
+        return .file(url)
+    }
+}
+
+/// Forwards `webkit.messageHandlers.<name>.postMessage(...)` without the web
+/// view's content controller retaining the window controller.
+final class ScriptMessageRelay: NSObject, WKScriptMessageHandler {
+    private let onMessage: (Any) -> Void
+    init(_ onMessage: @escaping (Any) -> Void) { self.onMessage = onMessage }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        onMessage(message.body)
+    }
+}
+
 // MARK: - Window controller
 
 final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     let webView: WKWebView
     let schemeHandler: BundleSchemeHandler
+    let browser = FolderBrowser()
     private var pageLoaded = false
-    private var pendingOpens: [URL] = []
+    private var pendingLoads: [(url: URL, browse: Bool)] = []
+    private var reportedFolders: Set<String> = []
 
     init(distRoot: URL) {
         schemeHandler = BundleSchemeHandler(root: distRoot)
@@ -103,6 +175,13 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
         webView.uiDelegate = self
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
+        // Arrow keys in the page ask for the previous (-1) / next (1) photo.
+        webView.configuration.userContentController.add(ScriptMessageRelay { [weak self] body in
+            guard let step = (body as? NSNumber)?.intValue, step != 0 else { return }
+            self?.browse(step > 0 ? 1 : -1)
+        }, name: "rawEditorBrowse")
+        // Keys reach the page without clicking into it first.
+        window.initialFirstResponder = webView
         webView.load(URLRequest(url: URL(string: "\(appScheme)://\(appHost)\(basePath)index.html")!))
     }
 
@@ -133,30 +212,75 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
         webView.evaluateJavaScript("window.__rawEditorZoom && window.__rawEditorZoom('\(action)')", completionHandler: nil)
     }
 
-    // Open a file from Finder: serve it through the scheme handler and let the
-    // page fetch it into a File, then run the normal open pipeline.
+    // Open a file from Finder / File ▸ Open…; the arrow keys then step
+    // through its folder.
     func open(_ url: URL) {
-        guard pageLoaded else { pendingOpens.append(url); return }
+        browser.setCurrent(url)
+        load(url, browse: false)
+    }
+
+    // Arrow keys: the previous/next photo in the current photo's folder.
+    func browse(_ step: Int) {
+        browser.step(step) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .file(let url): self.load(url, browse: true)
+            case .end: break // past either end: nothing happens, as in Photos or Lightroom
+            case .unreadable(let folder, let error): self.reportUnreadable(folder, error)
+            }
+        }
+    }
+
+    // Serve the file through the scheme handler and let the page fetch it
+    // into a File, then run the normal open pipeline.
+    private func load(_ url: URL, browse: Bool) {
+        guard pageLoaded else { pendingLoads.append((url, browse)); return }
         let token = schemeHandler.registerExternal(url)
-        let name = url.lastPathComponent
-        let nameJSON = String(data: try! JSONSerialization.data(withJSONObject: [name]), encoding: .utf8)!
+        let args = String(data: try! JSONSerialization.data(withJSONObject: ["/__external/\(token)", url.lastPathComponent]), encoding: .utf8)!
         let js = """
         (async () => {
-          const [name] = \(nameJSON);
-          for (let i = 0; i < 100 && !window.__rawEditorOpenFile; i++) await new Promise(r => setTimeout(r, 50));
-          const blob = await (await fetch('/__external/\(token)')).blob();
-          await window.__rawEditorOpenFile(new File([blob], name));
+          const [src, name] = \(args);
+          for (let i = 0; i < 100 && !window.__rawEditorOpenURL; i++) await new Promise(r => setTimeout(r, 50));
+          await window.__rawEditorOpenURL(src, name, \(browse));
         })()
         """
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    private func reportUnreadable(_ folder: URL, _ error: Error) {
+        // Once per folder: holding an arrow key shouldn't stack alerts.
+        guard reportedFolders.insert(folder.path).inserted, let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Can’t browse “\(folder.lastPathComponent)”"
+        alert.informativeText = "\(error.localizedDescription)\n\nTo step through its photos with the arrow keys, allow RAW Editor in System Settings › Privacy & Security › Files & Folders."
+        alert.beginSheetModal(for: window)
+    }
+
+    // Test hook (`--press`): an arrow key through the window's responder
+    // chain, as if typed.
+    func pressArrowForTesting(_ key: String) {
+        let keys: [String: (code: UInt16, char: Int)] = [
+            "left": (123, NSLeftArrowFunctionKey), "right": (124, NSRightArrowFunctionKey),
+            "down": (125, NSDownArrowFunctionKey), "up": (126, NSUpArrowFunctionKey),
+        ]
+        guard let key = keys[key], let scalar = UnicodeScalar(key.char), let window else { return }
+        let chars = String(Character(scalar))
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [.function, .numericPad],
+                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                            context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                                            isARepeat: false, keyCode: key.code) {
+                window.sendEvent(event)
+            }
+        }
+    }
+
     // MARK: WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
-        let queued = pendingOpens
-        pendingOpens.removeAll()
-        queued.forEach(open)
+        let queued = pendingLoads
+        pendingLoads.removeAll()
+        queued.forEach { load($0.url, browse: $0.browse) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -212,8 +336,10 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--pick"), i + 1 < args.count {
             let delay = args.firstIndex(of: "--pick-delay").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 0.5
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                completionHandler(args[i + 1] == "CANCEL" ? nil : [URL(fileURLWithPath: args[i + 1])])
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                let urls = args[i + 1] == "CANCEL" ? nil : [URL(fileURLWithPath: args[i + 1])]
+                if let first = urls?.first { self?.browser.setCurrent(first) }
+                completionHandler(urls)
             }
             return
         }
@@ -222,7 +348,9 @@ final class EditorWindowController: NSWindowController, WKUIDelegate, WKNavigati
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         guard let window else { completionHandler(nil); return }
-        panel.beginSheetModal(for: window) { result in
+        panel.beginSheetModal(for: window) { [weak self] result in
+            // The picked photo is where the arrow keys browse from.
+            if result == .OK, let first = panel.urls.first { self?.browser.setCurrent(first) }
             completionHandler(result == .OK ? panel.urls : nil)
         }
     }
@@ -276,6 +404,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--open"), i + 1 < args.count {
             controller?.open(URL(fileURLWithPath: args[i + 1]))
         }
+        // Test hook: `--press right@4,left@6.5` types arrow keys at those
+        // times (seconds after launch).
+        if let p = args.firstIndex(of: "--press"), p + 1 < args.count, let controller {
+            for item in args[p + 1].split(separator: ",") {
+                let parts = item.split(separator: "@")
+                guard parts.count == 2, let at = Double(parts[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { controller.pressArrowForTesting(String(parts[0])) }
+            }
+        }
         // Test hook: `--snapshot <out.png>` writes a window snapshot plus a
         // JSON status file (<out>.json) after 25 s (`--snapshot-delay <s>`), then quits.
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count, let controller {
@@ -312,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let closeRect = close.flatMap { $0.superview?.convert($0.frame, to: nil) }
                         let zoomRect = zoom.flatMap { $0.superview?.convert($0.frame, to: nil) }
                         let webRect = controller.webView.convert(controller.webView.bounds, to: nil)
-                        status += "\n{\"window\":\(r(window.frame)),\"screenVisible\":\(r(window.screen?.visibleFrame)),\"web\":\(r(webRect)),\"close\":\(r(closeRect)),\"zoomBtn\":\(r(zoomRect)),\"movable\":\(window.isMovable)}"
+                        status += "\n{\"window\":\(r(window.frame)),\"screenVisible\":\(r(window.screen?.visibleFrame)),\"web\":\(r(webRect)),\"close\":\(r(closeRect)),\"zoomBtn\":\(r(zoomRect)),\"movable\":\(window.isMovable),\"keysToWeb\":\(window.firstResponder === controller.webView),\"sheet\":\(window.attachedSheet != nil)}"
                         // Title bar strip as an image (the web content is drawn out of process, so it shows blank here)
                         if let frameView = window.contentView?.superview,
                            let rep = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) {
@@ -331,7 +468,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        NSApp.activate()
+        // A test run (`--snapshot`) stays in the background so it can't take
+        // the keyboard from whatever app is in use (`--press` types into the
+        // window directly).
+        if !args.contains("--snapshot") { NSApp.activate() }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

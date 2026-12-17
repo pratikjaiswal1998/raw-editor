@@ -7,8 +7,10 @@ import { AdjustmentPanel } from './AdjustmentPanel'
 import { ColorGradingPanel } from './ColorGradingPanel'
 import { MaskPanel } from './MaskPanel'
 import { ExportDialog } from './ExportDialog'
-import { updateRecentFileSettings } from '../utils/recent-files'
+import { persistCurrentEdits } from '../utils/recent-edits'
 import type { AdjustmentTab } from '../state/types'
+
+const BROWSE_STEP: Record<string, number> = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
 
 const TABS: { id: AdjustmentTab; label: string }[] = [
   { id: 'light', label: 'Light' },
@@ -133,7 +135,7 @@ export function Editor() {
     if (!fileName || !originalImage) return
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     saveTimerRef.current = setTimeout(() => {
-      void updateRecentFileSettings(fileName, { adjustments, masks, rotation })
+      void persistCurrentEdits()
     }, 2000)
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
@@ -171,6 +173,27 @@ export function Editor() {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [undo, redo, resetAdjustments, setActiveTab])
+
+  // Arrow keys step to the previous/next photo in the current photo's folder.
+  // Only in the Mac app: a web page can't list a folder. Left/Right always
+  // browse (as in Lightroom); Up/Down browse too, except on a focused slider,
+  // which they nudge. Never while typing in a field.
+  useEffect(() => {
+    const browser = window.webkit?.messageHandlers?.rawEditorBrowse
+    if (!browser) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const step = BROWSE_STEP[e.key]
+      if (!step || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return
+      const t = e.target
+      if (t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return
+      if (t instanceof HTMLElement && t.isContentEditable) return
+      if (t instanceof HTMLInputElement && (t.type !== 'range' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) return
+      e.preventDefault()
+      browser.postMessage(step)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
 
   return (
     <div className="editor" ref={editorRef}>
